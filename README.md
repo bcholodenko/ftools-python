@@ -106,11 +106,15 @@ section_NN_raw/
 ##### Editing
 
 - **imagefs `.ddb` bitmaps:** edit the `.png` in place (including its alpha
-  channel — see the `ddbconverter.py` section below for how transparency
+  channel — see the `imgconvert.py` `ddb` section below for how transparency
   maps between the two formats). The PNG can be resized to different
   dimensions than the original. Pack re-encodes it back to `.ddb`
   automatically if the `.png` is newer than the `.ddb`; an unedited `.ddb`
-  always passes through byte-for-byte unchanged.
+  always passes through byte-for-byte unchanged. Re-encoding applies the
+  same Floyd-Steinberg dithering as `imgconvert.py`'s `bmp` subcommand (see
+  that section for why) - pass `--no-dither` to `pack` to disable it
+  VBF-wide if needed; it has no effect on images that weren't actually
+  edited.
 - **imagefs other files:** overwrite in place under `files/`.
 - **imgsection images/fonts:** drop replacements into `custom/` using the
   same filename as the original (same convention as `imgunpacker.py`).
@@ -146,6 +150,14 @@ exceeding it can produce visual corruption even though the resulting file
 is well-formed. See `background_migration.py` below for a tool that edits
 within a fixed size budget instead of growing it.
 
+Resizing a `.ddb` whose filename contains `cut`, `pointer`, `tab_`,
+`message_center.ddb`, `tray`, `_on.ddb`, `_off.ddb`, `popups`, or
+`scale.ddb` prints an additional note: these tend to be one of a
+positioned or paired set (matching backgrounds, on/off state pairs, a
+tray and its corresponding tab, etc.), so a size change to one may need a
+matching change elsewhere to still line up correctly. Pack still applies
+the edit either way - it's a heads-up, not a block.
+
 ##### Working with a VBF that already has a bad checksum
 
 Both `unpack` and `pack` verify the file-level CRC-32 before doing
@@ -161,8 +173,8 @@ python3 ftool.py pack ./workspace/ patched.vbf --ignore-crc
 This downgrades the check to a printed warning instead of stopping.
 Nothing else changes - the actual section data is read/written exactly the
 same way, and `pack`'s output will have a correct checksum either way. The
-same `--ignore-crc` flag is available on `vbfeditor.py`,
-`imagefsunpacker.py`, and `imgunpacker.py`.
+same `--ignore-crc` flag is available on `vbfsection.py`'s `vbf`
+subcommand, `imagefsunpacker.py`, and `imgunpacker.py`.
 
 ---
 
@@ -196,81 +208,55 @@ Produces `./out_dir/patched.vbf`.
 
 ---
 
-## eifconverter.py
+## vbfsection.py
 
-##### EIF → BMP
-```
-python3 eifconverter.py -U -i logo.eif -o out.bmp
-```
+Manual, one-section-at-a-time VBF tools. Three subcommands, each a
+faithful port of a separate original FTools-5.0 command-line tool,
+operating at a different level of a VBF file. Grouped into one script
+because they're naturally used in sequence on the same file, not because
+they share code -- each subcommand's flags mirror its original tool's
+exactly, just nested under the subcommand name.
 
-##### BMP → EIF
-```
-python3 eifconverter.py -P -d 16 -i edited.bmp -o out.eif
-```
+For the common case -- unpack a whole VBF, edit resources, pack it back --
+`ftool.py` is simpler; it auto-detects section types and calls the same
+underlying logic these subcommands do, without needing you to manually
+chain them together. Reach for `vbfsection.py` when you want one of the
+original tools' exact one-step-at-a-time behavior, or need to operate on
+a section in isolation.
 
-EIF images come in three colour depths:
-- `-d 32` -- SUPERCOLOR, true colour (32-bit BGRA)
-- `-d 16` -- MULTICOLOR, 256-colour palette + per-pixel alpha
-- `-d 8`  -- MONOCHROME, 8-bit grayscale
-
-##### Bulk mode (shared palette)
-```
-python3 eifconverter.py -B -i ./bmp_dir -o ./eif_dir
-```
-
-Converts every `.bmp` in `bmp_dir` to 256-colour `.eif`, all sharing one
-combined palette computed across the whole set.
-
----
-
-## vbfeditor.py
+##### `vbf` -- whole-VBF unpack/pack/info (port of FTools-5.0's VbfEditor)
 
 Raw section-level access to `.vbf` files. Useful for inspecting or manually
 swapping binary sections; for full image/text editing, `ftool.py` is simpler.
 
-##### Unpack (extract raw binary sections + JSON config)
 ```
-python3 vbfeditor.py -u -i firmware.vbf -o ./dir
-```
-
-##### Pack back up
-```
-python3 vbfeditor.py -p -i ./dir/firmware.vbf_config.json -o out.vbf
+python3 vbfsection.py vbf -u -i firmware.vbf -o ./dir
+python3 vbfsection.py vbf -p -i ./dir/firmware.vbf_config.json -o out.vbf
+python3 vbfsection.py vbf -I -i firmware.vbf
 ```
 
-##### Show section info
-```
-python3 vbfeditor.py -I -i firmware.vbf
-```
-
----
-
-## imgsectionparser.py
+##### `imgsection` -- raw VBF section-1 (zip+EIF) unpack/pack (port of FTools-5.0's ImgSectionParser)
 
 Works directly on a raw image-section binary blob (e.g. a section file
-produced by `vbfeditor.py -u`, or the same data `imgunpacker.py` normally
-reads automatically from VBF section 1).
+produced by `vbfsection.py vbf -u`, or the same data `imgunpacker.py`
+normally reads automatically from VBF section 1).
 
 ```
-python3 imgsectionparser.py -u -i section_1.bin -o ./dest_dir
-python3 imgsectionparser.py -p -i ./dest_dir/_config.json -o ./patched.bin
+python3 vbfsection.py imgsection -u -i section_1.bin -o ./dest_dir
+python3 vbfsection.py imgsection -p -i ./dest_dir/_config.json -o ./patched.bin
 ```
 
----
+##### `textsection` -- raw VBF text-section unpack/pack (port of FTools-5.0's TextSectionParser)
 
-## textsectionparser.py
-
-##### Extract text resources to CSV
 ```
-python3 textsectionparser.py -u -i vbf_text_section.bin -o ./dest_dir
+python3 vbfsection.py textsection -u -i vbf_text_section.bin -o ./dest_dir
 ```
 
 Produces `ui_alerts.csv` and `ui_texts.csv`. Edit the `line_content` column
 of either file as needed.
 
-##### Pack back up
 ```
-python3 textsectionparser.py -p -i vbf_text_section.bin -o ./patched.bin
+python3 vbfsection.py textsection -p -i vbf_text_section.bin -o ./patched.bin
 ```
 
 The edited `.csv` files must sit in the **same directory** as the
@@ -318,6 +304,14 @@ python3 imagefsunpacker.py -p -e ./exported_dir -o patched.vbf firmware.vbf
 Sections whose files weren't actually touched are left byte-for-byte
 identical to the input; only changed sections are rebuilt and re-compressed.
 
+##### A note on aliased entries
+Some entries in a real image filesystem deliberately point at the exact
+same underlying data as another entry, rather than having their own copy
+(`background_migration.py`'s space-freeing step creates this on purpose).
+That sharing is preserved through edits and rebuilds automatically -
+editing one of the aliased entries only gives that one its own storage
+again, leaving the others still sharing theirs.
+
 ##### A note on the trailer checksum
 The image filesystem format ends with a 4-byte trailer value of unknown
 purpose, written as a best-effort placeholder when a section is rebuilt
@@ -334,15 +328,22 @@ are updated if that path is replaced.
 
 ---
 
-## ddbconverter.py
+## imgconvert.py
+
+Single-file image converters. Three subcommands, each a self-contained
+converter for a different image format this project deals with -- they
+don't share a format or workflow, grouped here only because each is a
+small, standalone "convert one file" tool.
+
+### `ddb` -- `.ddb` bitmaps
 
 Converts a single `.ddb` bitmap to/from `.png`. `ftool.py` handles `.ddb`
-conversion automatically during unpack/pack; use this tool for individual
-files.
+conversion automatically during unpack/pack; use this subcommand for
+individual files.
 
 ```
-python3 ddbconverter.py -U -i image.ddb -o image.png
-python3 ddbconverter.py -P -i edited.png -d image.ddb -o new.ddb
+python3 imgconvert.py ddb -U -i image.ddb -o image.png
+python3 imgconvert.py ddb -P -i edited.png -d image.ddb -o new.ddb
 ```
 
 Packing (`-P`) requires `-d/--donor`: the original `.ddb` file, which
@@ -355,6 +356,24 @@ resized image is rebuilt fresh at the new dimensions instead, since the
 donor's padding doesn't correspond to anything at a different size. PNG
 was chosen over BMP specifically because `.ddb` pixels can carry
 transparency, and PNG's alpha channel maps onto it directly.
+
+Packing applies Floyd-Steinberg dithering by default (the same algorithm,
+and literally the same code, as the `bmp` subcommand below - see that
+section for why) to avoid visible banding on gradients. This is a
+no-op for pixels already exactly representable in 5-bit color - in
+particular, packing a `.png` that was unpacked from a `.ddb` and never
+edited still round-trips byte-identically. Pass `--no-dither` to disable
+it (matches the literal nearest 5-bit level instead, same as before this
+existed).
+
+Pass `--efs` when the file came from an EXE-VBF's `efs.bin` container
+(extracted via `ftools_lib.efs.EfsFs`) rather than a graphics-VBF's
+`bitmaps.bin` imagefs - the two containers use a different row-padding
+rule for the same pixel formats (see Format below), and this flag selects
+the right one. Keep the file's real name on `-i`/`-d` when using this flag:
+it also doubles as the lookup key for two known files
+(`c489_backup_slot.ddb`, `das_TJA_grey_dash_6_.ddb`) whose row padding is a
+one-off override rather than following the general rule.
 
 ##### Format
 
@@ -410,18 +429,50 @@ repeat run (one pixel value repeated N times); the mask plane uses the same
 scheme one byte at a time instead of one 16-bit word at a time. Full bit-
 level detail is in the `ftools_lib/ddb.py` module docstring.
 
----
+### `eif` -- Ford EBD.EIF images
 
-## png_to_bmp_a1r5g5b5.py
+Port of FTools-5.0's EifViewer. `ftool.py` handles `.eif` conversion
+automatically for VBF section-1 (ImageSection) resources during
+unpack/pack; use this subcommand for individual files outside that flow.
+
+##### EIF → BMP
+```
+python3 imgconvert.py eif -U -i logo.eif -o out.bmp
+```
+
+##### BMP → EIF
+```
+python3 imgconvert.py eif -P -d 16 -i edited.bmp -o out.eif
+```
+
+EIF images come in three colour depths:
+- `-d 32` -- SUPERCOLOR, true colour (32-bit BGRA)
+- `-d 16` -- MULTICOLOR, 256-colour palette + per-pixel alpha
+- `-d 8`  -- MONOCHROME, 8-bit grayscale
+
+##### Bulk mode (shared palette)
+```
+python3 imgconvert.py eif -B -i ./bmp_dir -o ./eif_dir
+```
+
+Converts every `.bmp` in `bmp_dir` to 256-colour `.eif`, all sharing one
+combined palette computed across the whole set.
+
+### `bmp` -- PNG → 16-bit BMP (A1R5G5B5), no donor/VBF involved
 
 Standalone PNG → 16-bit BMP (A1R5G5B5) converter, independent of the
-`.ddb`/VBF pipeline above. Some IPC customization workflows expect a
+`.ddb`/VBF pipeline above in the sense that it produces a `.bmp` rather
+than touching any VBF - it does, however, import its dithering from
+`ftools_lib/ddb.py` (the same `dither_rgb_to_5bit()` `encode_ddb()` uses)
+specifically so the two always quantize color identically; it isn't a
+separate reimplementation. Some IPC customization workflows expect a
 bitmap in exactly this pixel format as a direct upload, rather than a
 `.ddb` file.
 
 ```
-python3 png_to_bmp_a1r5g5b5.py input.png output.bmp
-python3 png_to_bmp_a1r5g5b5.py input.png output.bmp --no-alpha
+python3 imgconvert.py bmp input.png output.bmp
+python3 imgconvert.py bmp input.png output.bmp --no-alpha
+python3 imgconvert.py bmp input.png output.bmp --no-dither
 ```
 
 Produces a standard `BITMAPINFOHEADER` BMP, 16 bits/pixel, `BI_BITFIELDS`
@@ -432,6 +483,45 @@ base/background bitmap rather than something with its own transparency
 mask (a separate mask image, saved as 8-bit grayscale, is generally
 expected to carry transparency information instead - that file is
 produced with standard image editing tools, not this script).
+
+5-bit-per-channel color only has 32 levels per channel, so a smooth
+gradient quantized naively shows visible banding. Floyd-Steinberg
+dithering is applied by default to break that up; pass `--no-dither` for
+plain nearest-level rounding instead (faster, but bands visibly on
+gradients - fine for flat-color icons where there's nothing to band).
+
+---
+
+## split_fullscreen_template.py
+
+Splits a single 1280x422 background template image into the 6 individual
+background pieces (`left`/`center`/`right`, `active`/`quiet`), each cropped
+to its correct position and size. Companion to `background_migration.py`:
+that tool relocates the 4 active/quiet-cut backgrounds to full-screen size
+as blank canvases; this one fills a canvas of that size from one source
+image, instead of requiring six manually-cropped pieces.
+
+```
+python3 split_fullscreen_template.py template.png ./output_dir/
+python3 split_fullscreen_template.py template.png ./output_dir/ --pieces active
+```
+
+Drop the resulting PNGs into the corresponding
+`images/variant/backgrounds/*.png` files in a `ftool.py`-unpacked
+workspace, then pack normally. The active pieces only fit correctly if the
+VBF has already been migrated to full-screen size first (see
+`background_migration.py`). `--pieces quiet` produces just the 3 pieces
+that stay at their original (non-migrated) size.
+
+For the 3 active pieces specifically, only the top 422 rows of each
+(440x448/796x448/424x474) canvas get filled from the source template - the
+extra height beyond that (26/26/52 rows) comes out fully transparent
+rather than filled with more cropped content. This matches the reference
+tool's own equivalent feature exactly (confirmed by re-implementing its
+row-mapping logic and testing it against a row-tagged image, not just by
+reading the geometry table) - the migrated canvas is taller than the
+literal 1280x422 screen it's meant to map onto, and that extra height is
+padding, not additional visible area.
 
 ---
 
@@ -474,17 +564,83 @@ added in this port:
 - **`imagefsunpacker.py`** / **`ftools_lib/imagefs.py`** -- QNX `mkifs`
   image filesystem support, for firmware downloads that use this container
   instead of (or alongside) the FTools zip+EIF format.
-- **`ddbconverter.py`** / **`ftools_lib/ddb.py`** -- pixel-level `.ddb`
-  bitmap conversion, covering all known format variants with byte-exact
-  round-trip.
-- **`png_to_bmp_a1r5g5b5.py`** -- standalone PNG to 16-bit BMP (A1R5G5B5)
-  converter.
+- **`imgconvert.py`**'s `ddb` subcommand / **`ftools_lib/ddb.py`** --
+  pixel-level `.ddb` bitmap conversion, covering all known format variants
+  with byte-exact round-trip.
+- **`imgconvert.py`**'s `bmp` subcommand -- standalone PNG to 16-bit BMP
+  (A1R5G5B5) converter.
 - **`background_migration.py`** -- full-screen background relocation
   within a graphics VBF's imagefs.
+- **`split_fullscreen_template.py`** -- splits one 1280x422 image into the
+  6 background pieces `background_migration.py` and the imagefs expect.
+- **`ftools_lib/efs.py`** -- read/extract support for the separate `efs.bin`
+  container format used by EXE-type VBFs.
 
-Everything else (`imgunpacker.py`, `eifconverter.py`, `vbfeditor.py`,
-`imgsectionparser.py`, `textsectionparser.py`, `ziprepacker.py`) is a
-direct port of the corresponding original FTools-5.0 tool.
+Everything else (`imgunpacker.py`, `imgconvert.py`'s `eif` subcommand,
+`vbfsection.py`'s `vbf`/`imgsection`/`textsection` subcommands,
+`ziprepacker.py`) is a direct port of the corresponding original
+FTools-5.0 tool - `imgconvert.py` and `vbfsection.py` just group several
+of those small single-purpose ports into one script each via subcommands,
+rather than one script per original tool.
+
+---
+
+## EFS container support (`ftools_lib/efs.py`)
+
+An EXE-type VBF (the one holding the main HMI executable) has its own
+`efs.bin` container for its own `.ddb` images, separate from the
+`imagefs`/`bitmaps.bin` format the rest of this project handles. It's a
+genuinely different format, not just different content:
+
+- No fixed directory section - each entry's header and its data are
+  interleaved, found by scanning forward in fixed 8-byte steps from a
+  fixed start offset, with a specific byte pattern marking a header and
+  another marking the end of the container.
+- Entries are padded with `0xFF`, not zero.
+- Its `.ddb` files use a different `realWidth` rounding rule than
+  `bitmaps.bin`'s - plain "smallest power of 2 >= width", with no minimum
+  of 16. `ddb.py`'s `decode_ddb()`/`encode_ddb()`/`is_supported_ddb()` all
+  accept `width_convention="efs"` for this; the default `"bitmaps"`
+  matches every other tool in this project. Two specific files
+  (`c489_backup_slot.ddb`, `das_TJA_grey_dash_6_.ddb`) don't follow that
+  rule and are special-cased by name in `ftools_lib/ddb.py`'s
+  `_EFS_REALWIDTH_OVERRIDES` - pass the file's real name as `context` (the
+  default for the CLI and the `EfsFs`-based workflow below) so the
+  override is actually reachable.
+
+`imgconvert.py`'s `ddb` subcommand supports this container via `--efs`
+(see that section above) for single-file conversion. For bulk extraction,
+or anything beyond single-file convert, use `ftools_lib.efs.EfsFs` directly:
+
+```python
+from ftools_lib.efs import EfsFs
+fs = EfsFs()
+fs.parse_file("efs.bin")
+fs.export("./out_dir")  # dumps every entry's raw bytes + a JSON manifest
+```
+
+`export()` writes raw bytes for every entry, `.ddb` files included - it
+does not decode them to `.png` the way `ftools_lib/imagefs.py`'s
+`export()` does. Decode one yourself through `ddb.py` with
+`width_convention="efs"`, the same way the tests do:
+
+```python
+import ftools_lib.ddb as ddbmod
+raw = fs.get_file_data("afe_background.ddb")
+decoded = ddbmod.decode_ddb(raw, context="afe_background.ddb", width_convention="efs")  # {"width","height","rgba"}
+```
+
+**Known limitation:** the header-detection rule is a loose pattern match
+against whatever bytes happen to be at each candidate position, not a
+true delimiter. Scanning through RLE-compressed pixel data occasionally
+produces a coincidental match in the middle of a file's own data, which
+truncates that file and desyncs parsing until the next genuine header is
+found. Confirmed against a real sample: this affects a minority of larger
+RLE-compressed files specifically (~10% of `.ddb` entries in that
+sample), not anything else. Treat an entry that fails to decode as
+suspect for this reason. `replace_file()` only supports same-size-or-
+smaller in-place replacement for now, deliberately - shifting later
+entries to support growing one would compound this risk.
 
 ---
 
