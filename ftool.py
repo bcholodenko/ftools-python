@@ -5,9 +5,12 @@ ftool.py - Master Ford/Volvo IPC firmware workspace tool.
 Unpacks a .vbf firmware file into an editable workspace directory, or
 repacks a previously-unpacked workspace back into a patched .vbf.
 
-Every sub-tool (imagefsunpacker, imgunpacker, textsectionparser, ddbconverter,
-eifconverter) is invoked automatically based on what is detected inside the
-VBF -- no manual tool-chaining required.
+Every sub-format (imagefs, ImageSection text/EIF resources, .ddb bitmaps) is
+handled automatically based on what is detected inside the VBF -- no manual
+tool-chaining required. (The same underlying logic is also available as
+standalone single-format tools -- see imagefsunpacker.py, imgunpacker.py,
+vbfsection.py, and imgconvert.py -- for working on one section or file at a
+time instead of a whole VBF.)
 
 Usage:
     ftool.py unpack firmware.vbf ./workspace/
