@@ -9,10 +9,10 @@ naming something like "bitmaps.bin.tar.gz") embed a QNX `mkifs` "image
 filesystem" blob in one of the VBF's binary sections, usually itself
 wrapped in a gzip-compressed tar archive. This is a different, separate
 container format from FTools' own zip+ttf "ImageSection" blob handled by
-imgsectionparser.py/imgunpacker.py, so it needs its own tool. See
-ftools_lib/imagefs.py's module docstring for the on-disk format details
-and an important caveat about the trailer checksum's exact algorithm not
-having been conclusively determined.
+vbfsection.py's imgsection subcommand/imgunpacker.py, so it needs its own
+tool. See ftools_lib/imagefs.py's module docstring for the on-disk format
+details and an important caveat about the trailer checksum's exact
+algorithm not having been conclusively determined.
 
 This tool scans every section of a .vbf file looking for either:
   - an imagefs blob directly (raw, unwrapped), or
@@ -29,9 +29,10 @@ Usage:
     imagefsunpacker.py -p -e ./exported_dir -o ./patched.vbf firmware.vbf
 
 If nothing under the exported directory was actually modified, repacking
-reproduces the original .vbf byte-for-byte (the same guarantee vbfeditor.py
-gives for its own unpack/repack); only sections containing files that were
-genuinely changed get rebuilt and re-compressed.
+reproduces the original .vbf byte-for-byte (the same guarantee
+vbfsection.py's vbf subcommand gives for its own unpack/repack); only
+sections containing files that were genuinely changed get rebuilt and
+re-compressed.
 """
 
 import argparse
