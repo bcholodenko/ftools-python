@@ -427,8 +427,8 @@ def dither_rgb_to_5bit(rgba: bytes, width: int, height: int) -> list:
     not-yet-processed neighbors (right, bottom-left, bottom,
     bottom-right, with the standard 7/3/5/1-sixteenths weights).
 
-    Shared by encode_ddb() and png_to_bmp_a1r5g5b5.py specifically so
-    both apply identical dithering - this is the single source of truth
+    Shared by encode_ddb() and imgconvert.py's bmp subcommand specifically
+    so both apply identical dithering - this is the single source of truth
     for that algorithm, not a copy of it.
 
     For a pixel whose 8-bit value already sits exactly on the 5-bit
@@ -612,8 +612,8 @@ def encode_ddb(original_data: bytes, rgba: bytes, width: int, height: int,
     the two named exceptions won't get caught.
 
     `dither` (default True) applies the same Floyd-Steinberg dithering as
-    png_to_bmp_a1r5g5b5.py - see dither_rgb_to_5bit(). This is a no-op
-    for pixels that are already exactly representable in 5-bit color (in
+    imgconvert.py's bmp subcommand - see dither_rgb_to_5bit(). This is a
+    no-op for pixels that are already exactly representable in 5-bit color (in
     particular, an entirely unedited decode_ddb() PNG round-trips
     byte-identically either way), so leaving it on doesn't change
     behavior for unedited files; it only changes how genuinely new or
