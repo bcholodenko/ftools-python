@@ -1,3 +1,4 @@
+If you found this project useful and want to support it and future projects: [<img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" width="150">](https://buymeacoffee.com/bcholodenko)
 # ftools-python
 
 A Python 3 port of [FTools-5.0](https://github.com/AuRoN89/FTools), a
