@@ -18,7 +18,7 @@ messages; `hmi` draws them.
 ## Controller (14C026-A* / -E*)
 
 PowerPC VLE. JS7T-14C026-AJB and JB5T-14C026-EB come from the same source:
-3293 of 3318 functions match. Flash is 0x8000-0xFFFFF; unused space from
+3293 functions pair up: 3184 match and 109 changed. Flash is 0x8000-0xFFFFF; unused space from
 0x922CC (JS7T) is filled with 0xEF. A second block (0xC04 bytes) loads at
 0x020002E4.
 
@@ -43,6 +43,28 @@ matched the Explorer's code for all 720 input combinations tried. That both
 builds take the message from the same CAN ID is *(inferred)* from matching
 handler code. A diagnostic read of the light states may report Tow/Haul as
 the "wait to start" light.
+
+### Hill Descent Control and Off Road Mode
+
+| Piece | JS7T-14C026-AJB | JB5T-14C026-EB |
+|---|---|---|
+| Hill Descent state, 3 bits | 0x400072DC + 0x14, decoded but unused | 0x4000720C + 0x14 |
+| Off Road state, 5 bits | 0x40007190 + 0x12 | 0x400070C0 + 0x12 |
+| Hill Descent logic, field | none, record 0x8C294 never written | 0x4BB80, 0x8BBA8 |
+| Off Road logic, field | none, record 0x8D164 never written | 0x4BD86, 0x8CA78 |
+
+`hmi` has a handler for all 11 Hill Descent and 4 Off Road messages, with the
+same display settings as the Explorer's, and the two
+`wrn_*_hill_descent_control` pictures are identical. The patch puts equivalent
+code (`hill_descent.s`, 288 bytes) in place of the diesel particulate filter
+message at 0x4C428, whose slot in the task table runs it. It keeps the previous
+state in two unused bytes, 0x40004156 and 0x40004157.
+
+It gave the same results as the Explorer's code in all 13,800 emulated steps
+tried, covering every message. *(inferred)*: that both builds take the states
+from the same CAN IDs, and which text `hmi` shows for each message. The Hill
+Descent popup has been confirmed in a car, Off Road Mode has not. Neither build
+has a Hill Descent light: the state only feeds the popup.
 
 ### Distance to empty
 

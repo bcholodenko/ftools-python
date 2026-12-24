@@ -39,9 +39,9 @@ labels. See [FIRMWARE.md](FIRMWARE.md) for how the firmware files fit together.
 
 | Confidence | Meaning | Settings |
 |---|---|---|
-| Tested | Changed on its own in an emulator, and the matching output changed | 78 |
+| Tested | Changed on its own in an emulator, and the matching output changed | 80 |
 | Traced | Followed through the code by reading it | 39 |
-| Likely | Read by the code for that feature, but the exact effect isn't confirmed | 29 |
+| Likely | Read by the code for that feature, but the exact effect isn't confirmed | 27 |
 | Unknown | Used by the firmware, but its purpose wasn't found | 21 |
 
 "Tested" does not mean tested in a car. See
@@ -74,7 +74,7 @@ labels. See [FIRMWARE.md](FIRMWARE.md) for how the firmware files fit together.
 | 3 | `10` | 1 | Auto unlock menu item | Traced |  |
 | 3 | `08` | 0 | Loads 125 (off: 0) into the trip/fuel setup. Purpose not found | Unknown |  |
 | 3 | `04` | 1 | Average speed page. **Confirmed in a car** | Tested |  |
-| 3 | `02` | 0 | Intelligent AWD page (wheel torque display) | Tested | U0100-00 |
+| 3 | `02` | 0 | Intelligent AWD page (wheel torque display) | Tested |  |
 | 4 | `80` | 1 | Ignition-on check on message 0x71A8. Purpose not found | Unknown |  |
 | 4 | `40` | 1 | The cluster rewrites this bit by itself (0x964A) after watching the car. Purpose not found | Unknown | U0452-81 |
 | 4 | `20` | 1 | Also rewritten by the cluster itself. Purpose not found | Unknown | U0452-81 |
@@ -142,12 +142,12 @@ Not used by this firmware: byte 1 bits `D0`, byte 3 bits `01`.
 | 3 | `01` | 0 | Auto hold warning | Tested |  |
 | 4 | `E0` | 3 | MyKey speed choices. Limiter: 1 = 65/70/75/80 mph (105 to 129 km/h), 2 = 62/68/75/81 mph (100 to 130 km/h), 4 = 87 mph (140 km/h), others = 80 mph (129 km/h). Warning: 3 = 45/55/65 mph, 0 and 4 to 7 = 47/56/62 mph, 1 and 2 = neither of those sets | Tested |  |
 | 4 | `10` | 1 | MyKey volume limit menu item | Tested |  |
-| 4 | `08` | 1 | Only changes which missing-data code is watched for (U0424-81 or U0557-81) | Traced | U0424-81, U0557-81 |
+| 4 | `08` | 1 | Only changes which missing-data code is watched for (U0424 or U0557) | Traced | U0424-80, U0424-81, U0557-80, U0557-81 |
 | 4 | `01` | 0 | Neutral tow menu item; also used by the shift-by-wire messages | Tested |  |
 | 5 | `20` | 0 | Enables a check (0x1374C) on two messages, one shared with auto stop-start. Purpose not found | Unknown |  |
 | 5 | `10` | 1 | Oil life page and oil change warnings | Tested |  |
 | 5 | `04` | 0 | One or two stage unlock menu item | Traced |  |
-| 5 | `02` | 0 | Outside temperature. **Confirmed in a car** | Tested | U0424-81 |
+| 5 | `02` | 0 | Outside temperature. **Confirmed in a car** | Tested | U0424-80, U0424-81 |
 | 5 | `01` | 0 | Overspeed indicator (`u8GCCOverspeedRTT`); also read by the upshift light. The code checks for both on and off | Likely |  |
 
 Not used by this firmware: byte 2 bits `0B`, byte 3 bits `02`, byte 4 bits `06`, byte 5 bits `C8`.
@@ -160,7 +160,7 @@ Not used by this firmware: byte 2 bits `0B`, byte 3 bits `02`, byte 4 bits `06`,
 | 1 | `40` | 0 | Perimeter alarm guard menu item | Tested |  |
 | 1 | `20` | 0 | Read by the park aid warning code (0x458E4) | Likely |  |
 | 1 | `10` | 0 | Rear park aid menu item and status | Tested |  |
-| 1 | `08` | 0 | Push-button start setting; key and MyKey messages | Tested |  |
+| 1 | `08` | 0 | Push-button start setting; key and MyKey messages | Tested | U0140-00 |
 | 1 | `04` | 0 | Power liftgate menu item and status | Tested |  |
 | 1 | `02` | 0 | "MyKey park aid cannot be deactivated" message | Likely |  |
 | 1 | `01` | 0 | Read beside the power liftgate bit in 0x3D52E | Likely |  |
@@ -305,8 +305,8 @@ Not used by this firmware: byte 1, byte 2 bits `60`, byte 3.
 
 | Byte | Bits | Default | Setting | Confidence | Trouble code |
 |---|---|---|---|---|---|
-| 1 | `18` | 0 | Adaptive cruise and distance alert (the code checks for 1 and 2) | Likely |  |
-| 1 | `04` | 1 | AWD warning / wrench light code (0x446C2) | Likely |  |
+| 1 | `18` | 0 | Adaptive cruise and distance alert; 1 and 2 change the pre-collision warning (`u8PreCollisionWrn`) | Tested |  |
+| 1 | `04` | 1 | AWD warning (`u8CheckAwd4wd4x4Wrn`) | Tested |  |
 | 2 | `20` | 0 | Read in the damping/steering menu setup (0x14758). Effect not found | Unknown |  |
 | 2 | `01` | 1 | Digital speedometer value (0x12B1C) | Likely |  |
 | 4 | `02` | 0 | Adaptive headlamps warning | Tested |  |

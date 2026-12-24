@@ -201,11 +201,16 @@ part number inside). It writes copies named in flashing order:
 | Part | What it does |
 |---|---|
 | `EJ7T-14C025-AA` | copied as it is |
-| `JS7T-14C026-AJB` | connects the Tow/Haul light; uses the Explorer's assumed fuel economy (18 instead of 28 mpg) for distance to empty |
+| `JS7T-14C026-AJB` | connects the Tow/Haul light; uses the Explorer's assumed fuel economy (18 instead of 28 mpg) for distance to empty; adds the Hill Descent Control and Off Road Mode messages |
 | `JS7T-14C026-BJB`, `JS7T-14C088-AJB` | corrects checksums if needed |
 | `JS7T-14C088-BJB` | corrects checksums if needed; points the fuel pump icon right |
 
-Options: `--no-tow`, `--no-range`, `--no-fuel-side`, `--repair-graphics`.
+Options: `--no-tow`, `--no-range`, `--no-hill`, `--no-fuel-side`,
+`--repair-graphics`. Gasoline vehicles only: the Tow/Haul and Hill Descent
+changes replace two diesel functions. The Hill Descent and Off Road Mode
+messages match the Explorer's logic in emulation. The Hill Descent popup also
+works in a car; Off Road Mode has not been confirmed in one. Use `--no-hill` to
+leave them out.
 Other firmware versions are refused. Flash at your own risk, and keep the
 originals.
 
@@ -617,16 +622,19 @@ In the default mode the section's overall size never changes.
 
 Patches the Mondeo controller firmware `JS7T-14C026-AJB` for an Explorer.
 `--tow` connects the Tow/Haul light; `--range` uses the Explorer's assumed
-fuel economy (18 instead of 28 mpg) for distance to empty. Only an unmodified
-file is accepted. Keep that file so you can flash it back.
+fuel economy (18 instead of 28 mpg) for distance to empty; `--hill` adds the
+Hill Descent Control and Off Road Mode messages (Hill Descent confirmed in a car). Only
+stock files, or files with just these patches, are accepted. Keep the original
+so you can flash it back.
 
 ```
-python3 controller_patch.py apply JS7T-14C026-AJB.vbf patched.vbf --tow --range
+python3 controller_patch.py apply JS7T-14C026-AJB.vbf patched.vbf --tow --range --hill
 python3 controller_patch.py check patched.vbf
 python3 controller_patch.py list
 ```
 
 How it was worked out is in [FIRMWARE.md](FIRMWARE.md).
+What each JS7T as-built setting does is in [AS-BUILT.md](AS-BUILT.md).
 
 ---
 

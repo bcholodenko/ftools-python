@@ -849,7 +849,7 @@ def _fuel_side_right(vbf: VbfFile) -> None:
 
 
 def cmd_explorer(inputs: list, out_dir: Path, tow: bool, range_: bool,
-                 fuel_right: bool, repair_graphics: bool) -> int:
+                 fuel_right: bool, repair_graphics: bool, hill: bool = True) -> int:
     """Prepare JS7T files for an Explorer. Originals are never modified."""
     files = []
     for item in inputs:
@@ -883,13 +883,13 @@ def cmd_explorer(inputs: list, out_dir: Path, tow: bool, range_: bool,
             if part == "EJ7T-14C025-AA":
                 pass
             elif what == "controller":
-                names = [n for n, on in (("tow", tow), ("range", range_)) if on]
+                names = [n for n, on in (("tow", tow), ("range", range_), ("hill", hill)) if on]
                 image = vbf.get_section_raw(0)
                 stock, had = _ctrl.split(image)
                 new = _ctrl.apply(image, names)
                 if new != image:
                     vbf.replace_section_raw(0, new)
-                suffix = "".join({"tow": "_TowHaul", "range": "_Range"}[n] for n in names)
+                suffix = "".join({"tow": "_TowHaul", "range": "_Range", "hill": "_HillDescent"}[n] for n in names)
                 print(f"    patches: {', '.join(names) or 'none'}"
                       + (f" (the input already had: {', '.join(had)})" if had else ""))
                 fixes = _fix_checksums(vbf)
@@ -981,6 +981,8 @@ def build_parser() -> argparse.ArgumentParser:
     ex.add_argument("--no-tow", action="store_true", help="don't connect the Tow/Haul light")
     ex.add_argument("--no-range", action="store_true",
                     help="keep the Mondeo's assumed fuel economy for distance to empty")
+    ex.add_argument("--no-hill", action="store_true",
+                    help="don't add the Hill Descent Control and Off Road Mode messages")
     ex.add_argument("--no-fuel-side", action="store_true",
                     help="don't point the fuel pump icon to the right")
     ex.add_argument("--repair-graphics", action="store_true",
@@ -1008,7 +1010,7 @@ def main() -> int:
         return cmd_fixsum(args.vbf, args.output)
     elif args.command == "explorer":
         return cmd_explorer(args.inputs, args.output, not args.no_tow, not args.no_range,
-                            not args.no_fuel_side, args.repair_graphics)
+                            not args.no_fuel_side, args.repair_graphics, not args.no_hill)
     else:
         parser.print_help()
         return 0
