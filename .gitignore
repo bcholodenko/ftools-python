@@ -216,3 +216,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Ford firmware and local workspaces
+*.vbf
+*.VBF
+workspace/

@@ -3,24 +3,17 @@ center_quiet_cut) to full-screen target dimensions within a VBF's bitmaps.bin
 imagefs blob, freeing the space they need by de-duplicating the startup
 needle-sweep animation frames and defragmenting the result.
 
-This deliberately never grows the overall imagefs - every step only
-relocates bytes within space that already exists, by design (growing the
-structure freely is what caused corruption in earlier, naive resize
-attempts - there's apparently a fixed size budget downstream).
+The cluster loads at most 16 MiB of graphics (see ftools_lib/imagefs.py), and
+the stock image is already 14.5 MiB, so the bigger backgrounds need room made
+for them. Two ways to do it:
 
-Trade-off: de-duplicating the major_pointer_* startup animation frames
-freezes that needle-sweep intro to a single static frame. This is real,
-visible, and not free - it's the price of the freed space.
-
-Pipeline:
-    join_major_pointers(blob)  - alias 58 of 59 startup-pointer frames to
-                                  one frame's data, zeroing the rest
-    defragment(blob)           - consolidate every resulting gap into one
-                                  contiguous free-space block
-    migrate_to_full_screen(blob) - relocate the 4 background pieces into
-                                  that block at their full-screen target
-                                  size, as blank (transparent) canvases
-                                  ready for custom artwork
+    default             Share one picture across all 59 startup needle-sweep
+                        frames and reuse the space. The image size does not
+                        change. The startup sweep becomes a static needle.
+    --keep-animation    Let the image grow towards the 16 MiB limit and drop
+                        only as many sweep frames as needed (each dropped
+                        frame repeats its neighbour). Uses up to 1.5 MiB more
+                        of the cluster's RAM. Not yet tried in a vehicle.
 """
 import struct
 import sys
@@ -139,10 +132,16 @@ def defragment(blob):
     return moved
 
 
+def blank_canvas(g):
+    """An empty, fully transparent format 4 bitmap of the given dimensions."""
+    header = struct.pack("<HHBBH", g["width"], g["height"], 0x82, 0x80, 4)
+    return header + bytes(g["realWidth"] * (g["realHeight"] + 1) * 2)
+
+
 def migrate_to_full_screen(blob):
     """Relocate the 4 background pieces to their full-screen target
     dimensions, in free space. New header is (width,height) from
-    TARGET_DIMENSIONS plus [type_byte=2, byte5=128, format=4]; pixel data is
+    TARGET_DIMENSIONS plus [type_byte=0x82, byte5=128, format=4]; pixel data is
     left blank/transparent (the user fills it with their own artwork
     afterward); the old location is zeroed."""
     sizes = []
@@ -166,13 +165,7 @@ def migrate_to_full_screen(blob):
         f = find_file(files, path)
         g = TARGET_DIMENSIONS[path]
 
-        new_header = bytearray(8)
-        struct.pack_into('<H', new_header, 0, g['width'])
-        struct.pack_into('<H', new_header, 2, g['height'])
-        new_header[4:8] = bytes([2, 128, 4, 0])
-
-        blob[c:c + 8] = bytes(new_header)
-        blob[c + 8:c + A] = bytes(A - 8)  # blank/transparent pixel data
+        blob[c:c + A] = blank_canvas(g)
 
         write_u32(blob, f['header_offset'], c)
         write_u32(blob, f['header_offset'] + 4, A)
@@ -183,7 +176,37 @@ def migrate_to_full_screen(blob):
     return total_needed
 
 
-def run_full_migration(vbf_path, out_path, section_idx=18, skip_join=False):
+def migrate_keep_animation(imagefs_bytes, headroom=256 * 1024):
+    """Swap in the full-size canvases, letting the image grow, and alias just
+    enough startup frames to stay `headroom` bytes under the load limit.
+    Returns (new_image, frames_dropped, frames_total)."""
+    ifs = ifmod.ImageFs()
+    ifs.parse(imagefs_bytes)
+    for path in MIGRATE_FILES:
+        entry = ifs.get_entry(path)
+        entry.data = blank_canvas(TARGET_DIMENSIONS[path])
+        entry.alias_key = None
+    frames = sorted((e for e in ifs.entries if "major_pointer_" in e.path), key=lambda e: e.path)
+    originals = [f.data for f in frames]
+    limit = ifmod.MAX_LOADABLE_SIZE - headroom
+    for dropped in range(len(frames)):
+        # Drop evenly spaced frames; never the first one, so every dropped
+        # frame has an earlier one to repeat.
+        drop = {1 + (2 * k + 1) * (len(frames) - 1) // (2 * dropped) for k in range(dropped)}
+        source = 0
+        for k, frame in enumerate(frames):
+            if k not in drop:
+                source = k
+            frame.data = originals[source]
+            frame.alias_key = ("frame", source)
+        image = ifs.rebuild()
+        if len(image) - 4 <= limit:
+            return image, dropped, len(frames)
+    raise RuntimeError("not enough space even after dropping startup frames")
+
+
+def run_full_migration(vbf_path, out_path, section_idx=None, skip_join=False,
+                       keep_animation=False, headroom=256 * 1024):
     """End-to-end: unwrap the imagefs section, run the full pipeline, rewrap,
     and write a new VBF. Returns a short summary string."""
     from ftools_lib.vbf import VbfFile
@@ -191,30 +214,47 @@ def run_full_migration(vbf_path, out_path, section_idx=18, skip_join=False):
 
     vbf = VbfFile()
     vbf.open_file(str(vbf_path))
-    sec_data = vbf.get_section_raw(section_idx)
+    if section_idx is None:
+        found = [i for i, (_, wrap) in ifu.find_imagefs_sections(vbf).items() if wrap]
+        if len(found) != 1:
+            raise RuntimeError(f"expected one graphics section in this VBF, found {len(found)}")
+        section_idx = found[0]
 
-    result = ifu._try_unwrap_gzip_tar(sec_data)
+    result = ifu._try_unwrap_gzip_tar(vbf.get_section_raw(section_idx))
     if result is None:
         raise RuntimeError(f"Section {section_idx} isn't a gzip+tar-wrapped imagefs - "
                             f"check this is the right section index for this VBF.")
     imagefs_bytes, wrap_info = result
-    blob = bytearray(imagefs_bytes)
-
     lines = []
-    if not skip_join:
-        freed = join_major_pointers(blob)
-        lines.append(f"de-duplicated startup-pointer animation frames, freed {freed:,} bytes "
-                      f"(trade-off: that animation is now a single static frame)")
+    if ifmod.check_loadable(imagefs_bytes)[0]:
+        damaged = ifmod.ImageFs()
+        damaged.parse(imagefs_bytes)
+        imagefs_bytes = damaged.rebuild()
+        lines.append("input image had a damaged ending (older tool version); rebuilt it first")
 
-    moved = defragment(blob)
-    lines.append(f"defragmented free space ({moved} entries repositioned)")
+    if keep_animation:
+        new_image, dropped, total = migrate_keep_animation(imagefs_bytes, headroom)
+        lines.append(f"kept {total - dropped} of {total} startup-sweep frames")
+        lines.append(f"image size {len(imagefs_bytes):,} -> {len(new_image):,} bytes "
+                     f"({ifmod.MAX_LOADABLE_SIZE - len(new_image) + 4:,} left before the load limit)")
+    else:
+        blob = bytearray(imagefs_bytes)
+        if not skip_join:
+            freed = join_major_pointers(blob)
+            lines.append(f"de-duplicated startup-pointer animation frames, freed {freed:,} bytes "
+                          f"(trade-off: that animation is now a single static frame)")
+        moved = defragment(blob)
+        lines.append(f"defragmented free space ({moved} entries repositioned)")
+        needed = migrate_to_full_screen(blob)
+        lines.append(f"relocated {len(MIGRATE_FILES)} background pieces to full-screen size "
+                     f"({needed:,} bytes)")
+        ifmod.refresh_checksum(blob)
+        new_image = bytes(blob)
 
-    needed = migrate_to_full_screen(blob)
-    lines.append(f"relocated {len(MIGRATE_FILES)} background pieces to full-screen size "
-                 f"({needed:,} bytes)")
-
-    new_section_bytes = ifu._rewrap_gzip_tar(bytes(blob), wrap_info)
-    vbf.replace_section_raw(section_idx, new_section_bytes)
+    errors, _ = ifmod.check_loadable(new_image)
+    if errors:
+        raise RuntimeError("the cluster would refuse this image: " + "; ".join(errors))
+    vbf.replace_section_raw(section_idx, ifu._rewrap_gzip_tar(new_image, wrap_info))
     vbf.save_to_file(str(out_path))
     return lines
 
@@ -224,10 +264,13 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("vbf", help="Input graphics VBF (the one containing the background .ddb files)")
     p.add_argument("output", help="Output VBF path")
-    p.add_argument("--section", type=int, default=18,
-                   help="Section index containing the imagefs (default: 18, "
-                        "matching ftool.py's own numbering - check with "
-                        "'ftool.py unpack' first if unsure)")
+    p.add_argument("--section", type=int, default=None,
+                   help="Section index containing the imagefs (default: found automatically)")
+    p.add_argument("--keep-animation", action="store_true",
+                   help="Let the image grow towards the 16 MiB load limit and keep nearly all "
+                        "of the startup needle sweep (not yet tried in a vehicle)")
+    p.add_argument("--headroom", type=int, default=256, metavar="KIB",
+                   help="With --keep-animation: space to leave for your artwork (default 256)")
     p.add_argument("--skip-join", action="store_true",
                    help="Skip de-duplicating the startup-pointer animation frames "
                         "(keeps that animation intact, but there may not be enough "
@@ -237,7 +280,9 @@ def main():
     print(f"Opening {args.vbf} …")
     try:
         lines = run_full_migration(args.vbf, args.output, section_idx=args.section,
-                                   skip_join=args.skip_join)
+                                   skip_join=args.skip_join,
+                                   keep_animation=args.keep_animation,
+                                   headroom=args.headroom * 1024)
     except Exception as e:
         print(f"Error: {e}")
         return 1

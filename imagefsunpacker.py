@@ -11,8 +11,7 @@ wrapped in a gzip-compressed tar archive. This is a different, separate
 container format from FTools' own zip+ttf "ImageSection" blob handled by
 vbfsection.py's imgsection subcommand/imgunpacker.py, so it needs its own
 tool. See ftools_lib/imagefs.py's module docstring for the on-disk format
-details and an important caveat about the trailer checksum's exact
-algorithm not having been conclusively determined.
+details and the rules the cluster applies before loading an image.
 
 This tool scans every section of a .vbf file looking for either:
   - an imagefs blob directly (raw, unwrapped), or
@@ -46,7 +45,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from ftools_lib.vbf import VbfFile, VbfError
-from ftools_lib.imagefs import ImageFs, ImageFsError
+from ftools_lib.imagefs import ImageFs, ImageFsError, check_loadable
 
 
 def _try_unwrap_gzip_tar(data: bytes):
@@ -89,6 +88,7 @@ def _try_unwrap_gzip_tar(data: bytes):
         "gzip_filename": gz_filename,
         "gzip_mtime": gz_mtime,
         "target_member": target.name,
+        "tar_size": len(decompressed),
         "members": [
             {
                 "name": m.name,
@@ -97,6 +97,9 @@ def _try_unwrap_gzip_tar(data: bytes):
                 "mtime": m.mtime,
                 "uid": m.uid,
                 "gid": m.gid,
+                # Ford's own 512-byte header, so a rebuild changes only the
+                # size and checksum fields of the file that was replaced.
+                "header": decompressed[m.offset:m.offset + 512].hex(),
             }
             for m in members
         ],
@@ -104,9 +107,29 @@ def _try_unwrap_gzip_tar(data: bytes):
     return content, wrap_info
 
 
-def _rewrap_gzip_tar(imagefs_bytes: bytes, wrap_info: dict) -> bytes:
+def _patch_tar_size(header: bytes, size: int) -> bytes:
+    """Set the size field of a tar header, keeping its number formatting."""
+    h = bytearray(header)
+    if int(bytes(h[124:136]).strip(b"\0 ") or b"0", 8) == size:
+        return bytes(h)
+    h[124:136] = b"%011o" % size + bytes(h[135:136])
+    h[148:156] = b" " * 8
+    h[148:156] = b"%06o" % sum(h) + header[154:156]
+    return bytes(h)
+
+
+def _build_tar(imagefs_bytes: bytes, wrap_info: dict) -> bytes:
+    members = wrap_info["members"]
+    if all("header" in m for m in members):
+        out = bytearray()
+        for m in members:
+            data = imagefs_bytes if m["name"] == wrap_info["target_member"] else b""
+            out += _patch_tar_size(bytes.fromhex(m["header"]), len(data)) + data
+            out += bytes(-len(data) % 512)
+        return bytes(out) + bytes(1024)
+    # Workspace unpacked by an older version: no saved headers.
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
         for m in wrap_info["members"]:
             ti = tarfile.TarInfo(name=m["name"])
             ti.type = m["type"].encode("latin-1") if isinstance(m["type"], str) else m["type"]
@@ -120,8 +143,11 @@ def _rewrap_gzip_tar(imagefs_bytes: bytes, wrap_info: dict) -> bytes:
             else:
                 ti.size = 0
                 tf.addfile(ti, io.BytesIO(b""))
-    tar_bytes = buf.getvalue()
+    return buf.getvalue()
 
+
+def _rewrap_gzip_tar(imagefs_bytes: bytes, wrap_info: dict) -> bytes:
+    tar_bytes = _build_tar(imagefs_bytes, wrap_info)
     out = io.BytesIO()
     gz_kwargs = {"mode": "wb", "fileobj": out, "mtime": wrap_info.get("gzip_mtime") or 0}
     if wrap_info.get("gzip_filename"):
@@ -148,6 +174,15 @@ def _entries_equal(a: list, b: list) -> bool:
         if e1.kind == "device" and (e1.dev, e1.rdev) != (e2.dev, e2.rdev):
             return False
     return True
+
+
+def build_checked(ifs: ImageFs) -> bytes:
+    """Build an image and refuse to return one the cluster would reject."""
+    blob = ifs.save_to_vector()
+    errors, _ = check_loadable(blob)
+    if errors:
+        raise ImageFsError("the cluster would refuse this image: " + "; ".join(errors))
+    return blob
 
 
 def find_imagefs_sections(vbf: VbfFile) -> dict:
@@ -218,25 +253,25 @@ def pack_vbf(vbf_path, exported_dir, out_path, ignore_crc=False) -> int:
         # Decide whether anything was actually edited by comparing
         # entry-level content (paths/metadata/data) against a fresh
         # parse of what's currently in the VBF -- NOT by comparing
-        # rebuilt bytes, since a rebuild can never exactly reproduce the
-        # original's unrecoverable tail padding or its checksum trailer
-        # (see imagefs.py's module docstring) even when nothing changed.
+        # recompressed bytes, since Python's gzip output differs from Ford's
+        # even for identical content.
         original_section = vbf.get_section_raw(idx)
         original_entry = original_found.get(idx)
         unchanged = False
         if original_entry is not None:
             orig_ifs = ImageFs()
             orig_ifs.parse(original_entry[0])
-            unchanged = _entries_equal(orig_ifs.entries, ifs.entries)
+            unchanged = (_entries_equal(orig_ifs.entries, ifs.entries)
+                         and not check_loadable(original_entry[0])[0])
 
         if unchanged:
             new_section_bytes = original_section
             print(f"Section {idx}: unchanged, keeping the original bytes as-is.")
         elif wrap_info is None:
-            new_section_bytes = ifs.save_to_vector()
+            new_section_bytes = build_checked(ifs)
             print(f"Section {idx}: repacked ({len(new_section_bytes)} bytes).")
         else:
-            imagefs_bytes = ifs.save_to_vector()
+            imagefs_bytes = build_checked(ifs)
             new_section_bytes = _rewrap_gzip_tar(imagefs_bytes, wrap_info)
             print(f"Section {idx}: repacked and re-wrapped in gzip+tar ({len(new_section_bytes)} bytes).")
 

@@ -21,6 +21,16 @@ auto-detects what's inside and invokes every sub-tool automatically:
 ```
 python3 ftool.py unpack firmware.vbf ./workspace/
 python3 ftool.py pack   ./workspace/ patched.vbf
+python3 ftool.py check  patched.vbf
+```
+
+**Graphics corrupted after flashing?** Earlier versions of this tool
+overwrote a marker the cluster looks for at the end of the graphics image, so
+it refused to load any edited file. Run `check` on your file, and `repair` to
+fix one you already made:
+
+```
+python3 ftool.py repair old-patched.vbf fixed.vbf
 ```
 
 See the [ftool.py](#ftoolpy) section below for full details. The individual
@@ -30,7 +40,7 @@ sub-tools remain available if you need finer-grained control.
 
 ## Installation
 
-Requires Python 3.9+ (tested on 3.12) and two pure-Python dependencies:
+Requires Python 3.9+ (tested on 3.9 and 3.13) and two pure-Python dependencies:
 
 ```
 pip3 install -r requirements.txt
@@ -98,6 +108,10 @@ section_NN_textsection/
   ui_alerts.csv                    ← editable alert strings
 ```
 
+**`bootimage`** (the boot image in part 14C026-F*): `data.bin`, plus a
+read-only copy of its files under `extracted/`. Changes to `extracted/` are not
+packed, because this part contains the bootloader.
+
 **`raw`** (anything else):
 ```
 section_NN_raw/
@@ -109,9 +123,10 @@ section_NN_raw/
 - **imagefs `.ddb` bitmaps:** edit the `.png` in place (including its alpha
   channel — see the `imgconvert.py` `ddb` section below for how transparency
   maps between the two formats). The PNG can be resized to different
-  dimensions than the original. Pack re-encodes it back to `.ddb`
-  automatically if the `.png` is newer than the `.ddb`; an unedited `.ddb`
-  always passes through byte-for-byte unchanged. Re-encoding applies the
+  dimensions than the original. Pack compares its pixels with what was
+  unpacked and re-encodes it if they differ (file times don't matter); an
+  unedited `.ddb` always passes through byte-for-byte unchanged. If an edited
+  image can't be encoded, pack stops and writes nothing. Re-encoding applies the
   same Floyd-Steinberg dithering as `imgconvert.py`'s `bmp` subcommand (see
   that section for why) - pass `--no-dither` to `pack` to disable it
   VBF-wide if needed; it has no effect on images that weren't actually
@@ -144,12 +159,55 @@ binary content), and every section separately carries its own CRC-16.
 packed file's checksums are always valid regardless of what the input
 looked like.
 
-If an imagefs section's repacked size grows beyond its original size (for
-example after significantly enlarging an image), `pack` prints a warning:
-real hardware appears to allocate a fixed amount of space per section, and
-exceeding it can produce visual corruption even though the resulting file
-is well-formed. See `background_migration.py` below for a tool that edits
-within a fixed size budget instead of growing it.
+The cluster loads at most 16 MiB (16,777,216 bytes) of graphics. The stock
+Explorer image uses 15,217,128, so there are about 1.5 MB to grow into. `pack`
+prints how much is left and refuses to write a file that is over the limit or
+that the cluster would reject for any other known reason. See
+[FIRMWARE.md](FIRMWARE.md) for where these rules come from.
+
+##### Check, repair and fix checksums
+```
+python3 ftool.py check  some.vbf
+python3 ftool.py repair some.vbf fixed.vbf
+python3 ftool.py fixsum some.vbf fixed.vbf
+```
+
+`check` verifies every checksum in the file and applies the same tests as the
+cluster's startup code. It also lists bitmaps that don't follow Ford's format.
+`pack` runs it automatically. A pass means the cluster will load the file. It
+can't tell you whether pictures are drawn where you want them.
+
+`fixsum` corrects out-of-date checksums and changes nothing else. Use it when
+FORScan stops with `Checksum doesn't match, Expected: ..., Actual: ...`, which
+is common with modified files shared online. It refuses compressed blocks that
+are actually damaged.
+
+`repair` also corrects graphics files made by an older version of this tool. It
+lists each bitmap it changes. Correcting a transparency flag can change how
+see-through areas look, so if a file already looks right on your cluster, use
+`fixsum` instead.
+
+Don't edit or repair gauge app files (`14C088-A*`/`-E*`) with versions of this
+tool from before December 24, 2026: they moved the programs inside.
+
+##### Prepare Mondeo JS7T files for an Explorer
+```
+python3 ftool.py explorer ./js7t-files/ ./explorer-files/
+```
+
+Give it a folder with the JS7T files (any names; they are recognised by the
+part number inside). It writes copies named in flashing order:
+
+| Part | What it does |
+|---|---|
+| `EJ7T-14C025-AA` | copied as it is |
+| `JS7T-14C026-AJB` | connects the Tow/Haul light; uses the Explorer's assumed fuel economy (18 instead of 28 mpg) for distance to empty |
+| `JS7T-14C026-BJB`, `JS7T-14C088-AJB` | corrects checksums if needed |
+| `JS7T-14C088-BJB` | corrects checksums if needed; points the fuel pump icon right |
+
+Options: `--no-tow`, `--no-range`, `--no-fuel-side`, `--repair-graphics`.
+Other firmware versions are refused. Flash at your own risk, and keep the
+originals.
 
 Resizing a `.ddb` whose filename contains `cut`, `pointer`, `tab_`,
 `message_center.ddb`, `tray`, `_on.ddb`, `_off.ddb`, `popups`, or
@@ -313,19 +371,18 @@ That sharing is preserved through edits and rebuilds automatically -
 editing one of the aliased entries only gives that one its own storage
 again, leaving the others still sharing theirs.
 
-##### A note on the trailer checksum
-The image filesystem format ends with a 4-byte trailer value of unknown
-purpose, written as a best-effort placeholder when a section is rebuilt
-from scratch (see `ftools_lib/imagefs.py`). An unmodified section is
-always repacked from its original bytes untouched, so this only matters
-if you actually change something inside a section. Treat an edited,
-repacked VBF as untested until verified on real hardware.
+##### The end of the image
+The image ends with a checksum and the marker word `0x00FF7EEB`. Both are
+written correctly on every rebuild. An untouched stock image rebuilt from its
+parts is identical to the original.
 
 ##### A note on duplicate paths
 Real firmware has been observed to contain more than one directory entry
 under the exact same path (an intentional QNX shadowing mechanism, not
-corruption). Both copies are exported to disambiguated filenames and both
-are updated if that path is replaced.
+corruption). In the Explorer graphics the two copies are different images
+(for example a 42x36 and a 56x36 `fuel_telltale.ddb`), so each is exported
+under its own name: `fuel_telltale.png` and `fuel_telltale.dup2.png`. Edit
+both, since it isn't known which one the cluster uses.
 
 ---
 
@@ -348,7 +405,7 @@ python3 imgconvert.py ddb -P -i edited.png -d image.ddb -o new.ddb
 ```
 
 Packing (`-P`) requires `-d/--donor`: the original `.ddb` file, which
-supplies the header byte (type_byte/byte5/format) verbatim. The
+supplies the format. The
 replacement image can be a different size than the original - the file's
 width/height fields and internal layout are recomputed to match. Same-size
 edits additionally preserve any padding columns/rows from the donor
@@ -389,7 +446,7 @@ PNG, re-encode to `.ddb`, identical to the original) for every one of them.
 |---|---|---|---|
 | 0 | 2 | width | visible width, pixels |
 | 2 | 2 | height | visible height, pixels |
-| 4 | 1 | type_byte | observed 0x02/0x03/0x82; doesn't affect decoding |
+| 4 | 1 | type_byte | 0x02 opaque, 0x82 one-bit transparency, 0x03 mask plane; set from the pixels when encoding |
 | 5 | 1 | byte5 | always 0x80 in every sample |
 | 6 | 1 | format | see table below — determines everything else |
 | 7 | 1 | always 0 |
@@ -536,22 +593,66 @@ that frees up.
 
 ```
 python3 background_migration.py input-FB.vbf output-FB.vbf
+python3 background_migration.py input-FB.vbf output-FB.vbf --keep-animation
 ```
 
 The 4 relocated pieces come out as blank/transparent canvases at full
 size, ready for custom artwork. Options:
 
-- `--skip-join` -- keep the startup needle-sweep pointer animation intact
-  instead of de-duplicating its frames down to one static frame; there may
+- `--keep-animation` -- let the image grow towards the 16 MiB limit instead of
+  freezing the startup needle sweep. Keeps 54 of its 59 frames on the Explorer
+  file. Accepted by the cluster's loader in emulation, **not yet tried in a
+  vehicle**.
+- `--headroom KIB` -- with `--keep-animation`, space to leave for your artwork
+  (default 256).
+- `--skip-join` -- skip the frame sharing in the default mode; there may
   not be enough free space for the migration without that step, though.
-- `--section N` -- the imagefs section index, if it isn't the usual one
-  for your VBF (unpack with `ftool.py` first to check).
+- `--section N` -- the imagefs section index. Found automatically by default.
 
-Unlike a plain resize through `ftool.py` (which rebuilds the imagefs
-section at whatever size the new content needs), this tool only ever
-relocates existing data within space that's already accounted for within
-the section, so the section's overall size never changes - see the size
-note in the `ftool.py` section above for why that matters.
+In the default mode the section's overall size never changes.
+
+---
+
+## controller_patch.py
+
+Patches the Mondeo controller firmware `JS7T-14C026-AJB` for an Explorer.
+`--tow` connects the Tow/Haul light; `--range` uses the Explorer's assumed
+fuel economy (18 instead of 28 mpg) for distance to empty. Only an unmodified
+file is accepted. Keep that file so you can flash it back.
+
+```
+python3 controller_patch.py apply JS7T-14C026-AJB.vbf patched.vbf --tow --range
+python3 controller_patch.py check patched.vbf
+python3 controller_patch.py list
+```
+
+How it was worked out is in [FIRMWARE.md](FIRMWARE.md).
+
+---
+
+## loader_emulator.py
+
+Developer tool: runs the cluster's own startup code from `JB5T-14C026-FB.vbf`
+on an emulated CPU against your graphics file, and reports whether it accepts
+it. Needs `pip3 install unicorn`.
+
+```
+python3 loader_emulator.py JB5T-14C026-FB.vbf patched.vbf
+```
+
+---
+
+## Tests
+
+```
+pip3 install pytest unicorn
+FTOOLS_GRAPHICS_VBF=JB5T-14C088-FB.vbf FTOOLS_BOOT_VBF=JB5T-14C026-FB.vbf python3 -m pytest tests
+```
+
+Without the two variables, only the tests that need no firmware run. Set
+`FTOOLS_CONTROLLER_VBF=JS7T-14C026-AJB.vbf` and
+`FTOOLS_GAUGE_VBF=JB5T-14C088-EB.vbf` to test the Explorer patches and the
+gauge app too.
 
 ---
 
