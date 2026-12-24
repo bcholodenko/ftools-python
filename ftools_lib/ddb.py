@@ -10,9 +10,13 @@ HEADER (8 bytes, little-endian, common to all variants):
     Offset  Size  Field
     0       2     width      (u16) visible image width, pixels
     2       2     height     (u16) visible image height, pixels
-    4       1     type_byte  observed: 0x02, 0x03, 0x82. High bit meaning
-                             unknown; doesn't affect decoding; preserved
-                             verbatim on round-trip.
+    4       1     type_byte  how transparency is stored:
+                               0x02  no transparency; bit 15 set on every pixel
+                               0x82  1-bit transparency in bit 15
+                               0x03  separate 8-bit mask plane
+                             Holds for all 307 bitmaps in JB5T-14C088-FB, with
+                             no exceptions. encode_ddb() derives it from the
+                             pixels instead of copying the donor's value.
     5       1     byte5      always observed as 0x80; meaning unknown;
                              preserved verbatim on round-trip.
     6       1     format     fully determines pixel layout, compression,
@@ -48,9 +52,12 @@ ROW PADDING ("real width" / "real height"):
                                                    _EFS_REALWIDTH_OVERRIDES)
                    = ceil(width / 4) * 4          (format == 2 only, both
                                                    conventions)
-        realHeight = derived from the file size (see _raw_real_height())
-                     for the 3 raw variants, or simply equal to the
-                     declared height for the 2 RLE variants.
+        realHeight = raw variants: height, plus one spare row when the
+                     height is not a power of two (never for format 2);
+                     the body is then zero-padded to a multiple of 64
+                     bytes. See _body_layout(); it reproduces the size of
+                     all 187 raw bitmaps in JB5T-14C088-FB.
+                     RLE variants: the declared height, no padding.
     A mask/alpha plane, when present, uses its own row width:
         maskWidth  = ceil(realWidth / 8) * 8
     Which convention applies is a property of which container the file
@@ -213,6 +220,22 @@ def _mask_width(real_width: int) -> int:
     return ((real_width + 7) // 8) * 8
 
 
+TYPE_OPAQUE = 0x02
+TYPE_BIT_ALPHA = 0x82
+TYPE_MASK = 0x03
+
+
+def _body_layout(fmt: int, height: int, real_width: int) -> tuple:
+    """(rows, body_size) Ford's converter uses for a raw (non-RLE) bitmap.
+
+    With a mask, the mask plane starts at rows * real_width * 2. Leaving the
+    spare row out therefore shifts the mask by one row for any reader that
+    computes its position from the header."""
+    rows = height if fmt == 2 or height & (height - 1) == 0 else height + 1
+    row_bytes = real_width * 2 + (0 if fmt == 4 else _mask_width(real_width))
+    return rows, (rows * row_bytes + 63) // 64 * 64
+
+
 def _raw_real_height(fmt: int, width: int, height: int, real_width: int, file_size: int) -> tuple:
     """Derive (color_real_height, mask_real_height) for the 3 non-RLE
     formats (2, 4, 6) from the file size. When the simple division isn't
@@ -221,6 +244,10 @@ def _raw_real_height(fmt: int, width: int, height: int, real_width: int, file_si
     they are not always equal."""
     body_size = file_size - DDB_HEADER_SIZE
     s = real_width
+    rows, expected = _body_layout(fmt, height, s)
+    if body_size == expected:
+        return rows, rows
+    # Not the standard size (e.g. written by another tool): infer the rows.
     if fmt == 4:
         c = body_size / s / 2
         if c == int(c) and int(c) >= height:
@@ -589,7 +616,7 @@ def encode_ddb(original_data: bytes, rgba: bytes, width: int, height: int,
     """Re-encode RGBA pixel data back into .ddb format.
 
     Uses `original_data` (a real .ddb file) as a donor for the header
-    (type_byte/byte5/format) and, when `width`/`height` match the donor
+    (byte5/format) and, when `width`/`height` match the donor
     exactly, for any padding columns/rows beyond the visible rectangle too
     (preserved verbatim, giving a byte-identical file for unedited
     pixels - including for the RLE formats, since the encoder reproduces
@@ -637,7 +664,7 @@ def encode_ddb(original_data: bytes, rgba: bytes, width: int, height: int,
     if resized:
         # Fresh buffers at the new size - no donor pixel data carries over,
         # since the donor's padding/layout corresponds to different dimensions.
-        color_h = mask_h = height
+        color_h = mask_h = height if hdr["rle"] else _body_layout(fmt, height, s)[0]
         donor_color = bytes(s * color_h * 2)
         mask_plane = bytearray(m * mask_h) if hdr["mask"] else bytearray()
     elif hdr["rle"]:
@@ -659,6 +686,10 @@ def encode_ddb(original_data: bytes, rgba: bytes, width: int, height: int,
 
     color_plane = bytearray(donor_color)
     dithered = dither_rgb_to_5bit(rgba, width, height) if dither else None
+    if hdr["mask"]:
+        type_byte = TYPE_MASK
+    else:
+        type_byte = TYPE_OPAQUE if min(rgba[3::4]) >= 0x80 else TYPE_BIT_ALPHA
     for row in range(height):
         c_row_off = row * s * 2
         m_row_off = row * m
@@ -678,6 +709,8 @@ def encode_ddb(original_data: bytes, rgba: bytes, width: int, height: int,
                     # preserve the donor's bit so unedited pixels round-trip exactly.
                     donor_word = struct.unpack_from("<H", donor_color, c_row_off + col * 2)[0]
                     val |= (donor_word & 0x8000)
+                else:
+                    val |= 0x8000  # set on every masked pixel Ford ships
                 mask_plane[m_row_off + col] = a
             else:
                 if a >= 0x80:
@@ -695,13 +728,62 @@ def encode_ddb(original_data: bytes, rgba: bytes, width: int, height: int,
         new_body = bytearray(color_plane)
         if hdr["mask"]:
             new_body += mask_plane
-        if not resized:
-            consumed_total = len(new_body)
-            if len(body) > consumed_total:
-                new_body += body[consumed_total:]
+        if resized:
+            new_body += bytes(_body_layout(fmt, height, s)[1] - len(new_body))
+        elif len(body) > len(new_body):
+            new_body += body[len(new_body):]
 
-    new_header = struct.pack(_HEADER_FMT, width, height, hdr["type_byte"], hdr["byte5"], fmt)
+    new_header = struct.pack(_HEADER_FMT, width, height, type_byte, hdr["byte5"], fmt)
     return new_header + bytes(new_body)
+
+
+def check_ddb(data: bytes, context: str = "<ddb data>",
+              width_convention: str = "bitmaps") -> list:
+    """List the ways a bitmap differs from what Ford's converter produces.
+    Empty for every stock bitmap. Raises DdbError if it can't be decoded."""
+    decoded = decode_ddb(data, context, width_convention)
+    hdr = _parse_header(data, context)
+    s = _real_width(hdr["format"], hdr["width"], width_convention, context)
+    problems = []
+    if hdr["mask"]:
+        want = TYPE_MASK
+    else:
+        want = TYPE_OPAQUE if min(decoded["rgba"][3::4]) >= 0x80 else TYPE_BIT_ALPHA
+    if hdr["type_byte"] != want:
+        problems.append(f"transparency flag is 0x{hdr['type_byte']:02x}, pixels need 0x{want:02x}")
+    if not hdr["rle"]:
+        size = _body_layout(hdr["format"], hdr["height"], s)[1]
+        if len(data) - DDB_HEADER_SIZE < size:
+            problems.append(f"padding is short by {size - (len(data) - DDB_HEADER_SIZE)} bytes")
+    return problems
+
+
+def repair_ddb(data: bytes, context: str = "<ddb data>",
+               width_convention: str = "bitmaps") -> bytes:
+    """Fix what check_ddb() reports without changing any visible pixel."""
+    if not check_ddb(data, context, width_convention):
+        return data
+    hdr = _parse_header(data, context)
+    fmt, height = hdr["format"], hdr["height"]
+    s = _real_width(fmt, hdr["width"], width_convention, context)
+    body = data[DDB_HEADER_SIZE:]
+    if not hdr["rle"]:
+        rows, size = _body_layout(fmt, height, s)
+        if len(body) < size:
+            color_h = _raw_real_height(fmt, hdr["width"], height, s, len(data))[0]
+            color = body[:s * height * 2] + bytes(s * (rows - height) * 2)
+            mask = b""
+            if hdr["mask"]:
+                start, row = s * color_h * 2, _mask_width(s)
+                mask = body[start:start + row * height] + bytes(row * (rows - height))
+            body = color + mask
+            body += bytes(size - len(body))
+    if hdr["mask"]:
+        type_byte = TYPE_MASK
+    else:
+        rgba = decode_ddb(data, context, width_convention)["rgba"]
+        type_byte = TYPE_OPAQUE if min(rgba[3::4]) >= 0x80 else TYPE_BIT_ALPHA
+    return struct.pack(_HEADER_FMT, hdr["width"], height, type_byte, hdr["byte5"], fmt) + body
 
 
 # ── file-level helpers ────────────────────────────────────────────────────────

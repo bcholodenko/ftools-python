@@ -74,35 +74,34 @@ followed by, depending on `mode & S_IFMT`:
     S_IFCHR/S_IFBLK/S_IFIFO -> unsigned long dev; unsigned long rdev;
                 char path[];
 
-A 4-byte `struct image_trailer { unsigned long cksum; }` follows
-immediately after `image_size` bytes (so the whole file is exactly
-`image_size + 4` bytes long). The trailer's exact checksum algorithm could
-not be conclusively determined: testing against a real 15MB sample showed
-the body (header+directory+files, as little-endian 32-bit words) already
-summed to exactly zero on its own, independent of the trailer value, which
-strongly suggests *some* complement-style design was used by the original
-mkifs build tool, but the precise formula relating it to the stored
-trailer value wasn't pinned down despite testing the common variants
-(plain 32-bit two's-complement sum, 16/32-bit end-around-carry sums,
-CRC-32, Adler-32, and a header+directory-only variant). This module:
-  - preserves the original trailer byte-for-byte whenever nothing in the
-    image filesystem was modified (a guaranteed byte-identical round trip,
-    the same approach already used elsewhere in this project for VBF's
-    and ImageSection's own less-mysterious checksums), and
-  - for an image filesystem that *was* modified, recomputes the trailer
-    using the best-effort, documented-intent formula (the value that
-    makes the body's own 32-bit word-sum complement to zero). This value
-    has not been verified against any real consuming code. The sample
-    firmware this was reverse-engineered from is a non-bootable UI
-    resource bundle (no preceding `startup_header`/IPL boot chain), so
-    it's plausible this checksum isn't actually checked by whatever loads
-    these resources on the IPC -- but this has not been confirmed either.
-    Treat a repacked-with-changes file as untested until verified on real
-    hardware or a simulator.
+The end of the image (both parts matter):
+
+    [file data][0-3 bytes of zero padding]
+    unsigned long cksum;       <- struct image_trailer. INSIDE image_size:
+                                  chosen so all 32-bit words of the first
+                                  image_size bytes sum to zero.
+    unsigned long 0x00FF7EEB;  <- the QNX startup-header signature, at offset
+                                  image_size, i.e. immediately after the image.
+
+That last word is not a checksum. The cluster's startup code (part 14C026,
+"startup-jade-cd4") reads it before it will load the graphics partition:
+
+    size = *(u32 *)(0x10E00000 + 8)              # image_size
+    if size > 0x1000000:                          "IFS3 size is invalid, not loading"
+    if *(u32 *)(0x10E00000 + size) != 0xFF7EEB:   "IFS3 invalid signature, not loading"
+
+When either check fails the image is not copied to RAM and the display
+memory region is computed from a null address, so the screen is corrupted
+even though the file flashed without an error. Earlier versions of this
+module wrote a made-up checksum over the signature on every rebuild, which
+is what made edited files fail. An untouched stock image now rebuilds from
+its parts byte-for-byte.
 """
 
+import array
 import json
 import struct
+import sys
 from pathlib import Path
 
 from .utils import read_file, write_file
@@ -134,16 +133,77 @@ _SYMLINK_EXTRA_FMT = "<HH"       # sym_offset, sym_size
 _DEVICE_EXTRA_FMT = "<II"        # dev, rdev
 
 
+# Word the startup code requires immediately after the image (see above).
+STARTUP_SIGNATURE = 0x00FF7EEB
+# Largest image_size the startup code will load.
+MAX_LOADABLE_SIZE = 0x1000000
+# What the install script erases for this partition (flashctl -o 14m -l 18m).
+FLASH_PARTITION_SIZE = 18 * 1024 * 1024
+
+
+# Programs in an image start on a memory page boundary.
+PROGRAM_ALIGN = 4096
+
+
 class ImageFsError(RuntimeError):
     pass
 
 
+def word_sum(data) -> int:
+    """Sum of little-endian 32-bit words, modulo 2**32."""
+    words = array.array("I")
+    words.frombytes(bytes(data))
+    if sys.byteorder == "big":
+        words.byteswap()
+    return sum(words) & 0xFFFFFFFF
+
+
+def finish_image(body: bytes) -> bytes:
+    """Append the checksum word and the startup signature to an image body
+    (everything up to, not including, the checksum word)."""
+    cksum = (-word_sum(body)) & 0xFFFFFFFF
+    return bytes(body) + struct.pack("<II", cksum, STARTUP_SIGNATURE)
+
+
+def refresh_checksum(blob: bytearray) -> None:
+    """Recompute the checksum word of an image edited in place."""
+    image_size = struct.unpack_from("<I", blob, 8)[0]
+    struct.pack_into("<I", blob, image_size - 4, 0)
+    struct.pack_into("<I", blob, image_size - 4,
+                     (-word_sum(blob[:image_size])) & 0xFFFFFFFF)
+
+
+def check_loadable(blob: bytes):
+    """Apply the cluster's own load rules to a finished image.
+
+    Returns (errors, warnings), lists of strings. An error means the startup
+    code will refuse to load the image; do not flash it. A warning is
+    something the startup code tolerates but Ford's build never produces."""
+    errors, warnings = [], []
+    if len(blob) < _HEADER_FIXED_SIZE or blob[:7] != IMAGE_SIGNATURE:
+        return ["not a QNX image filesystem"], warnings
+    image_size = struct.unpack_from("<I", blob, 8)[0]
+    if image_size > MAX_LOADABLE_SIZE:
+        errors.append(
+            f"image is {image_size:,} bytes; the cluster only loads images up to "
+            f"{MAX_LOADABLE_SIZE:,} (over by {image_size - MAX_LOADABLE_SIZE:,})")
+    if len(blob) > FLASH_PARTITION_SIZE:
+        errors.append(f"image does not fit the {FLASH_PARTITION_SIZE:,}-byte flash partition")
+    if image_size + 4 > len(blob):
+        errors.append("image is truncated: the word after the image is missing")
+        return errors, warnings
+    sig = struct.unpack_from("<I", blob, image_size)[0]
+    if sig != STARTUP_SIGNATURE:
+        errors.append(
+            f"the word after the image is 0x{sig:08X}, it must be 0x{STARTUP_SIGNATURE:08X}; "
+            f"the cluster will not load these graphics")
+    if image_size % 4 or word_sum(blob[:image_size]) != 0:
+        warnings.append("internal image checksum is wrong (not checked at boot on this firmware)")
+    return errors, warnings
+
+
 def _round_up4(n: int) -> int:
     return (n + 3) & ~3
-
-
-def _round_up8(n: int) -> int:
-    return (n + 7) & ~7
 
 
 def _cstr(buf: bytes) -> str:
@@ -158,6 +218,7 @@ class DirEntry:
     __slots__ = (
         "kind", "path", "ino", "mode", "gid", "uid", "mtime",
         "extattr_offset", "data", "target", "dev", "rdev", "alias_key",
+        "disk_rel",
     )
 
     def __init__(self, kind, path, ino=0, mode=0, gid=0, uid=0, mtime=0,
@@ -183,6 +244,9 @@ class DirEntry:
         # without introducing new aliasing just because two independent
         # entries happen to currently hold identical bytes.
         self.alias_key = alias_key
+        # Path of this entry's file inside an exported workspace (set by
+        # import_config()); lets callers find companion files such as PNGs.
+        self.disk_rel = None
 
 
 class ImageFs:
@@ -198,8 +262,7 @@ class ImageFs:
         self.is_open = False
         # Set by parse(); returned verbatim by save_to_vector() as long as
         # nothing has been modified since, guaranteeing a byte-identical
-        # round trip for the unmodified case (the trailer checksum's exact
-        # algorithm is not reliably known -- see module docstring).
+        # round trip for the unmodified case.
         self._original_bytes = None
 
     # ------------------------------------------------------------------ #
@@ -227,11 +290,10 @@ class ImageFs:
         spare = list(ints[9:19])
         mountflags = ints[19]
 
-        if image_size + 4 > len(bin_data):
+        if image_size > len(bin_data):
             raise ImageFsError(
-                f"Truncated QNX image filesystem: header declares image_size={image_size} "
-                f"(needs {image_size + 4} bytes total including the trailer), but only "
-                f"{len(bin_data)} bytes are available."
+                f"Truncated QNX image filesystem: header declares image_size={image_size}, "
+                f"but only {len(bin_data)} bytes are available."
             )
         if dir_offset < _HEADER_FIXED_SIZE or dir_offset > hdr_dir_size or hdr_dir_size > image_size:
             raise ImageFsError(
@@ -409,7 +471,7 @@ class ImageFs:
                 data_file = files_dir / disk_rel
                 data_file.parent.mkdir(parents=True, exist_ok=True)
                 write_file(data_file, e.data)
-                item["data_file"] = str(Path("files") / disk_rel)
+                item["data_file"] = (Path("files") / disk_rel).as_posix()
                 if e.alias_key is not None:
                     # [offset, size] this entry shared with others in the
                     # original image - see DirEntry.alias_key. Lets pack
@@ -468,6 +530,7 @@ class ImageFs:
                     alias_key = item.get("alias_key")
                     entries.append(DirEntry("file", *common, data=data,
                                             alias_key=tuple(alias_key) if alias_key is not None else None))
+                    entries[-1].disk_rel = item["data_file"].replace("\\", "/")
                 elif kind == "dir":
                     entries.append(DirEntry("dir", *common))
                 elif kind == "symlink":
@@ -522,9 +585,12 @@ class ImageFs:
         return record
 
     def save_to_vector(self) -> bytes:
-        if self._original_bytes is not None:
+        if self._original_bytes is not None and not check_loadable(self._original_bytes)[0]:
             return self._original_bytes
+        return self.rebuild()
 
+    def rebuild(self) -> bytes:
+        """Build the image from its parts, even if nothing was modified."""
         if not self.entries:
             raise ImageFsError("Cannot build an image filesystem with no directory entries.")
 
@@ -547,30 +613,26 @@ class ImageFs:
         # this matters because some entries are deliberately made to alias
         # each other (e.g. to free up space elsewhere) and a naive rebuild
         # would silently undo that by writing each one out independently.
-        # If any member of such a group has since been edited so the group
-        # is no longer byte-identical throughout, the whole group falls
-        # back to independent placement rather than guessing which subset
-        # still matches.
-        alias_groups = {}
-        for entry in self.entries:
-            if entry.kind == "file" and entry.alias_key is not None:
-                alias_groups.setdefault(entry.alias_key, []).append(entry)
-        still_aliasable = {
-            key for key, members in alias_groups.items()
-            if len(members) > 1 and len({e.data for e in members}) == 1
-        }
-
+        # Grouping on (alias_key, data) means that editing one member gives
+        # only that one its own storage; the rest keep sharing.
+        #
+        # Programs are different: the gauge application image (14C088-A*/-E*)
+        # keeps every one of them on a page boundary, and that must survive.
         cursor = hdr_dir_size
         final_records = []
         file_blobs = []
         placed_offset_by_alias_key = {}
         for entry in self.entries:
             if entry.kind == "file":
-                key = entry.alias_key if entry.alias_key in still_aliasable else None
+                key = (entry.alias_key, entry.data) if entry.alias_key is not None else None
                 existing_offset = placed_offset_by_alias_key.get(key) if key is not None else None
                 if existing_offset is not None:
                     final_records.append(self._encode_entry(entry, existing_offset))
                 else:
+                    if entry.data[:4] == b"\x7fELF":
+                        pad = -cursor % PROGRAM_ALIGN
+                        file_blobs.append(bytes(pad))
+                        cursor += pad
                     final_records.append(self._encode_entry(entry, cursor))
                     file_blobs.append(entry.data)
                     if key is not None:
@@ -579,9 +641,8 @@ class ImageFs:
             else:
                 final_records.append(self._encode_entry(entry))
 
-        body_len_unpadded = cursor
-        image_size = _round_up8(body_len_unpadded)
-        tail_pad = image_size - body_len_unpadded
+        files_end = cursor
+        image_size = _round_up4(files_end) + 4   # + image_trailer.cksum
 
         header = struct.pack(
             _HEADER_FIXED_FMT,
@@ -594,28 +655,14 @@ class ImageFs:
         header += b"\x00" * (dir_offset - len(header))
 
         directory = b"".join(final_records) + b"\x00\x00\x00\x00"
-        files = b"".join(file_blobs) + (b"\x00" * tail_pad)
-
-        body = header + directory + files
-        if len(body) != image_size:
+        body = header + directory + b"".join(file_blobs)
+        body += b"\x00" * (image_size - 4 - len(body))
+        if len(body) != image_size - 4:
             raise ImageFsError(
                 f"Internal error building image filesystem: expected body length "
-                f"{image_size}, got {len(body)}."
+                f"{image_size - 4}, got {len(body)}."
             )
-
-        trailer = self._best_effort_checksum(body)
-        return body + struct.pack("<I", trailer)
-
-    @staticmethod
-    def _best_effort_checksum(body: bytes) -> int:
-        """Best-effort trailer value: makes the body's own little-endian
-        32-bit word sum complement to zero. Documented as unverified in
-        the module docstring -- this is an educated guess at the design
-        intent, not a confirmed algorithm."""
-        total = 0
-        for off in range(0, len(body), 4):
-            total = (total + struct.unpack_from("<I", body, off)[0]) & 0xFFFFFFFF
-        return (-total) & 0xFFFFFFFF
+        return finish_image(body)
 
     def save_to_file(self, out_path):
         write_file(out_path, self.save_to_vector())

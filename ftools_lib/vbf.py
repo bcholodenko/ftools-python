@@ -24,7 +24,7 @@ from pathlib import Path
 from .crc import crc32 as _crc32_calc, crc16_ccitt_false
 from .utils import read_file, write_file
 
-_RE_FILE_CHECKSUM = re.compile(r"\bfile_checksum.*=.*0x(.*);")
+_RE_FILE_CHECKSUM = re.compile(r"\bfile_checksum\s*=\s*0x([0-9a-fA-F]+)\s*;")
 _RE_BYTES = re.compile(r"\bBytes:.*?(\d+)")
 _RE_BYTES_LINE = re.compile(r"// Bytes:    \d+")
 
@@ -94,9 +94,7 @@ class VbfFile:
         self.content_size = len(data) - data_section_offset
 
         m2 = _RE_BYTES.search(self.ascii_header)
-        if not m2:
-            print("Warning: the VBF header does not specify a content length (no '// Bytes:' comment); skipping that check.")
-        else:
+        if m2:  # many stock files have no such comment
             if self.content_size != int(m2.group(1)) + 20:
                 # NOTE: i don't know why but real content size is 20 bytes
                 # more than the header's Bytes value - preserved verbatim
@@ -117,10 +115,15 @@ class VbfFile:
         end = len(data)
         while i < end:
             section_offset = i
+            if i + 8 > end:
+                raise VbfError(f"{end - i} stray bytes after the last section; the VBF is damaged.")
             start_addr = struct.unpack_from(">I", data, i)[0]
             i += 4
             length = struct.unpack_from(">I", data, i)[0]
             i += 4
+            if i + length + 2 > end:
+                raise VbfError(f"Section at offset 0x{section_offset:x} runs past the end of the file; "
+                               f"the VBF is truncated or damaged.")
             sec_data = data[i:i + length]
             i += length
             crc16 = struct.unpack_from(">H", data, i)[0]
@@ -239,7 +242,7 @@ class VbfFile:
         # Preserve the original hex case (some VBFs use lowercase, others uppercase)
         fmt = "{:08x}" if old_hex == old_hex.lower() else "{:08X}"
         new_crc_hex = fmt.format(self.crc32)
-        self.ascii_header = self.ascii_header.replace(old_hex, new_crc_hex)
+        self.ascii_header = self.ascii_header[:m.start(1)] + new_crc_hex + self.ascii_header[m.end(1):]
 
         m2 = _RE_BYTES_LINE.search(self.ascii_header)
         if m2:
@@ -258,6 +261,26 @@ class VbfFile:
         except OSError as e:
             raise VbfError(f"Could not create output file '{file_path}': {e}")
         return 0
+
+    # ---------------------------------------------------------------- #
+    def stale_sections(self) -> list:
+        """Indices of sections whose stored CRC-16 doesn't match their data.
+        Flashing tools compare it with the cluster's own result and stop."""
+        return [i for i, sec in enumerate(self.sections)
+                if sec.crc16 != crc16_ccitt_false(sec.data)]
+
+    def refresh_section_crcs(self) -> list:
+        """Correct every stale CRC-16; returns (index, old, new) for each."""
+        changed = []
+        for i in self.stale_sections():
+            sec = self.sections[i]
+            old, sec.crc16 = sec.crc16, crc16_ccitt_false(sec.data)
+            changed.append((i, old, sec.crc16))
+        return changed
+
+    def part_number(self) -> str:
+        m = re.search(r'sw_part_number\s*=\s*"([^"]+)"', self.ascii_header)
+        return m.group(1) if m else ""
 
     # ---------------------------------------------------------------- #
     def get_section_raw(self, section_idx: int) -> bytes:
